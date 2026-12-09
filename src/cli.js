@@ -292,11 +292,21 @@ async function printTreasuryCost(options, { path, exchange, coin, now, stdout, c
     'DATE', `${coin} CHANGE`, `AVG PRICE (USDT/${coin})`,
     'EST. COST USDT (GROSS)', 'EST. REVENUE USDT (GROSS)', 'EST. NET COST USDT (GROSS)',
   ];
-  const rows = [...report.summaries, ...report.rows].map((row) => [
+  const cells = (row) => [
     row.date, row.amount, money(row.price), money(row.cost), money(row.revenue), money(row.netCost),
-  ]);
+  ];
+  const rows = [...report.summaries, ...report.rows].map(cells);
+  const result = (cycle) => cycle.sum.cost === null || cycle.sum.revenue === null
+    ? null : subtractDecimals(cycle.sum.revenue, cycle.sum.cost);
   if (format === 'csv') {
-    printCsv(headers, rows, stdout);
+    const csvRows = [report, ...report.closed].flatMap((cycle, index) => (
+      [...cycle.summaries, ...cycle.rows].map((row) => [
+        index === 0 ? 'CURRENT' : 'CLOSED', cycle.from ?? '', cycle.to ?? '', ...cells(row),
+        index !== 0 && row.date === 'SUM' ? money(result(cycle)) : '',
+      ])
+    ));
+    csvRows.push(['CLOSED_TOTAL', '', '', ...cells(report.closedTotal.sum), money(result(report.closedTotal))]);
+    printCsv(['SCOPE', 'FROM', 'TO', ...headers, 'EST. RESULT USDT (GROSS)'], csvRows, stdout);
     return;
   }
   stdout(`Exchange: ${exchange}`);
@@ -304,9 +314,10 @@ async function printTreasuryCost(options, { path, exchange, coin, now, stdout, c
   stdout(`Treasury file: ${path}`);
   stdout(`As of: ${new Date(asOf).toISOString()}`);
   stdout('Basis: daily net treasury changes (UTC), own same-day USDT trade averages; gross, before fees.');
+  stdout(report.from ? `Current cycle: ${report.from} to ${report.to} (UTC movement dates)` : 'Current cycle: none; treasury is empty.');
   printTable(headers, rows, stdout);
   stdout('ADDED / RELEASED summarize positive / negative net days. SUM shows the current target, ' +
-    'net cost (cost - revenue), and net cost per remaining coin.');
+    'net cost (cost - revenue), and net cost per remaining coin for the CURRENT cycle only.');
   for (const [label, total] of [['Added', report.added], ['Released', report.released]]) {
     stdout(`${label}: priced ${total.pricedAmount} ${coin}; unpriced ${total.unpricedAmount} ${coin}; ` +
       `known subtotal: ${money(total.knownValue)} USDT (gross).`);
@@ -314,6 +325,19 @@ async function printTreasuryCost(options, { path, exchange, coin, now, stdout, c
   if (report.sum.netCost === null) {
     stdout('N/A: no USDT sale price for one or more nonzero days; affected totals are unavailable.');
   }
+  stdout('Closed cycles (UTC): estimated result = revenue - cost; excluded from the current cycle.');
+  const closedHeaders = [
+    'FROM', 'TO', `${coin} ADDED`, `${coin} RELEASED`,
+    `AVG ADD (USDT/${coin})`, `AVG RELEASE (USDT/${coin})`,
+    'EST. COST USDT', 'EST. REVENUE USDT', 'EST. RESULT USDT',
+  ];
+  const closedRows = [...report.closed, report.closedTotal].map((cycle, index) => [
+    index === report.closed.length ? 'TOTAL' : cycle.from,
+    index === report.closed.length ? '' : cycle.to,
+    cycle.added.amount, cycle.released.amount, money(cycle.added.price), money(cycle.released.price),
+    money(cycle.sum.cost), money(cycle.sum.revenue), money(result(cycle)),
+  ]);
+  printTable(closedHeaders, closedRows, stdout);
   stdout('Release revenue is estimated: free/ignore do not prove a sale. This is not realized profit. ' +
     'Targets may be unfunded; today\'s average can change.');
 }
@@ -1251,14 +1275,19 @@ it across upgrades. All orders spending a reserved coin respect this balance.
 Cost prices each UTC day's net change (add - free - ignore) using your own
 volume-weighted USDT trade price that day. Positive days add estimated cost;
 negative days add estimated release revenue; zero-net days are omitted.
-SUM: current target, net cost (cost - revenue), net cost / current target.
+SUM: current cycle only; target, net cost (cost - revenue), net cost / target.
 ADDED / RELEASED: separate quantities, estimated values and weighted prices.
 Missing prices are N/A, never zero; a zero balance has no average price.
 Cost reads authenticated exchange history without trading or changing the ledger.
 Free/ignore do not prove a sale: revenue is estimated, not realized profit.
 --format table|csv    Default: table; SUM, ADDED, RELEASED, then daily changes
 --decimals 0..100     Price/value display precision, default 5 (rounded)
-No date filter: all daily changes in the ledger are included, even at zero balance.`,
+A cycle closes when the daily closing treasury balance reaches zero. The next
+nonzero day starts a new cycle. Partial releases stay within their cycle.
+Closed cycles show cost, revenue and estimated result separately; their result
+never offsets the current cycle. Empty current treasury: zero cost, N/A average.
+CSV adds SCOPE (CURRENT/CLOSED/CLOSED_TOTAL), FROM, TO and EST. RESULT USDT (GROSS).
+No date filter: the full ledger is read to find cycle boundaries.`,
     price: `Usage: ${CLI_INVOCATION} price [--exchange safetrade|coinex] --pair BTC-USDT`,
     status: `Usage: ${CLI_INVOCATION} status [--exchange safetrade|coinex] --coin PEARL,USDT
 

@@ -47,8 +47,11 @@ function fixture(t, exchange = 'safetrade') {
   return { root, path, queries, seed, run, invoke, activity: (value) => { activity = value; } };
 }
 
-const HEADER = 'DATE,PEARL CHANGE,AVG PRICE (USDT/PEARL),EST. COST USDT (GROSS),EST. REVENUE USDT (GROSS),EST. NET COST USDT (GROSS)';
-const csvRows = (result) => result.output.split('\n').slice(1).map((line) => line.split(','));
+const HEADER = 'SCOPE,FROM,TO,DATE,PEARL CHANGE,AVG PRICE (USDT/PEARL),EST. COST USDT (GROSS),EST. REVENUE USDT (GROSS),EST. NET COST USDT (GROSS),EST. RESULT USDT (GROSS)';
+const rawCsvRows = (result) => result.output.split('\n').slice(1).map((line) => line.split(','));
+const scopedRows = (result, scope) => rawCsvRows(result).filter((row) => row[0] === scope);
+const csvRows = (result) => result.output.startsWith('SCOPE,')
+  ? scopedRows(result, 'CURRENT').map((row) => row.slice(3, 9)) : rawCsvRows(result);
 const summaries = (result) => csvRows(result).slice(0, 3);
 
 // Same sequence and UTC dates as the reported 16 PEARL ledger; IDs do not affect accounting.
@@ -168,7 +171,7 @@ test('same-day cancellations and ignore/re-add are netted first; net cost and av
 });
 
 for (const action of ['free', 'ignore']) {
-  test(`${action}: zero current balance retains historical costs/revenue and has no average`, async (t) => {
+  test(`${action}: zero balance shows an empty current cycle and separate closed history`, async (t) => {
     const f = fixture(t);
     await f.seed([
       { at: '2026-11-06T00:00:00Z', amount: '6' },
@@ -178,10 +181,14 @@ for (const action of ['free', 'ignore']) {
     const result = await f.run(['--format', 'csv']);
     assert.equal(result.code, 0, result.error);
     assert.deepEqual(summaries(result), [
-      ['SUM', '0', 'N/A', '12', '18', '-6'],
-      ['ADDED', '6', '2', '12', '0', '12'],
-      ['RELEASED', '-6', '3', '0', '18', '-18'],
+      ['SUM', '0', 'N/A', '0', '0', '0'],
+      ['ADDED', '0', 'N/A', '0', '0', '0'],
+      ['RELEASED', '0', 'N/A', '0', '0', '0'],
     ]);
+    assert.deepEqual(scopedRows(result, 'CLOSED')[0],
+      ['CLOSED', '2026-11-06', '2026-11-07', 'SUM', '0', 'N/A', '12', '18', '-6', '6']);
+    assert.deepEqual(scopedRows(result, 'CLOSED_TOTAL')[0].slice(3),
+      ['SUM', '0', 'N/A', '12', '18', '-6', '6']);
     assert.equal(f.queries.length, 1);
   });
 }
@@ -345,3 +352,117 @@ for (const exchange of ['safetrade', 'coinex']) {
     assert.deepEqual(summaries(result)[0], ['SUM', '2', '2', '4', '0', '4']);
   });
 }
+
+for (const exchange of ['safetrade', 'coinex']) {
+  test(`${exchange}: December report prices only the current 34 PEARL, keeping the old 20-coin result separate`, async (t) => {
+    const f = fixture(t, exchange);
+    const old = [
+      ['2026-11-07', '4', '7.056'], ['2026-11-09', '2', '3.21818'],
+      ['2026-11-10', '4', '6.06'], ['2026-11-11', '2', '2.92'],
+      ['2026-11-12', '2', '2.75143'], ['2026-11-13', '2', '2.83146'],
+      ['2026-11-14', '2', '2.99377'], ['2026-11-15', '2', '3.06803'],
+    ];
+    const current = [
+      ['2026-11-28', '2', '3.37257'], ['2026-11-29', '2', '3.38403'],
+      ['2026-11-30', '2', '3.29387'], ['2026-12-01', '2', '3.35247'],
+      ['2026-12-02', '2', '3.29963'], ['2026-12-04', '2', '3.0154'],
+      ['2026-12-05', '2', '2.7322'], ['2026-12-06', '5', '6.86892'],
+      ['2026-12-07', '5', '7.21074'], ['2026-12-08', '5', '6.78871'],
+      ['2026-12-09', '5', '6.907'],
+    ];
+    const additions = (rows) => rows.map(([date, amount]) => ({ at: `${date}T00:00:00Z`, amount }));
+    await f.seed([...additions(old),
+      { at: '2026-11-16T00:00:00Z', action: 'free', amount: '18' },
+      { at: '2026-11-17T00:00:00Z', action: 'free', amount: '2' },
+      ...additions(current),
+    ]);
+    // Use the supplied rounded day values as fixture prices, not live API claims.
+    f.activity({ swaps: [...old, ...current].map(([date, qty, value]) => swap(`${date}T12:00:00Z`, qty, value)).concat([
+      swap('2026-11-16T12:00:00Z', '18', '30.27027'),
+      swap('2026-11-17T12:00:00Z', '2', '3.44836'),
+    ]) });
+    const clock = { now: () => Date.parse('2026-12-09T14:28:44Z') };
+    const before = readFileSync(f.path, 'utf8');
+    const result = await f.run(['--format', 'csv'], clock);
+    assert.equal(result.code, 0, result.error);
+    assert.deepEqual(summaries(result), [
+      ['SUM', '34', '1.47722', '50.22554', '0', '50.22554'],
+      ['ADDED', '34', '1.47722', '50.22554', '0', '50.22554'],
+      ['RELEASED', '0', 'N/A', '0', '0', '0'],
+    ]);
+    assert.equal(csvRows(result).slice(3).length, 11);
+    assert.equal(csvRows(result)[3][0], '2026-11-28');
+    assert.deepEqual(scopedRows(result, 'CLOSED')[0], [
+      'CLOSED', '2026-11-07', '2026-11-17', 'SUM', '0', 'N/A', '30.89887', '33.71863', '-2.81976', '2.81976',
+    ]);
+    assert.deepEqual(scopedRows(result, 'CLOSED_TOTAL')[0].slice(6), ['30.89887', '33.71863', '-2.81976', '2.81976']);
+    assert.ok(rawCsvRows(result).every((row) => row.length === 10));
+    const table = await f.run([], clock);
+    assert.equal(table.code, 0, table.error);
+    assert.match(table.output, /Current cycle: 2026-11-28 to 2026-12-09/);
+    assert.match(table.output, /SUM\s+34\s+1\.47722\s+50\.22554\s+0\s+50\.22554/);
+    assert.match(table.output, /2026-11-07\s+2026-11-17\s+20\s+20\s+1\.54494\s+1\.68593\s+30\.89887\s+33\.71863\s+2\.81976/);
+    assert.equal(readFileSync(f.path, 'utf8'), before);
+  });
+}
+
+test('multiple closed gains/losses stay separate from the current cycle and partial releases do not close it', async (t) => {
+  const f = fixture(t);
+  await f.seed([
+    { at: '2026-11-01T00:00:00Z', amount: '5' },
+    { at: '2026-11-02T00:00:00Z', action: 'free', amount: '5' },
+    { at: '2026-11-03T00:00:00Z', amount: '4' },
+    { at: '2026-11-04T00:00:00Z', action: 'ignore', amount: '4' },
+    { at: '2026-11-05T00:00:00Z', amount: '3' },
+    { at: '2026-11-06T00:00:00Z', action: 'free', amount: '1' },
+  ]);
+  f.activity({ swaps: [
+    swap('2026-11-01T12:00:00Z', '1', '2'), swap('2026-11-02T12:00:00Z', '1', '3'),
+    swap('2026-11-03T12:00:00Z', '1', '4'), swap('2026-11-04T12:00:00Z', '1', '3'),
+    swap('2026-11-05T12:00:00Z', '1', '7'), swap('2026-11-06T12:00:00Z', '1', '7'),
+  ] });
+  const result = await f.run(['--format', 'csv']);
+  assert.equal(result.code, 0, result.error);
+  assert.deepEqual(summaries(result)[0], ['SUM', '2', '7', '21', '7', '14']);
+  assert.deepEqual(scopedRows(result, 'CLOSED').filter((row) => row[3] === 'SUM').map((row) => row[9]), ['5', '-4']);
+  assert.deepEqual(scopedRows(result, 'CLOSED_TOTAL')[0].slice(6), ['26', '27', '-1', '1']);
+});
+
+test('missing prices invalidate only their own cycle, never another cycle', async (t) => {
+  const f = fixture(t);
+  await f.seed([
+    { at: '2026-11-01T00:00:00Z', amount: '2' },
+    { at: '2026-11-02T00:00:00Z', action: 'free', amount: '2' },
+    { at: '2026-11-03T00:00:00Z', amount: '3' },
+  ]);
+  f.activity({ swaps: [swap('2026-11-02T12:00:00Z', '1', '4'), swap('2026-11-03T12:00:00Z', '1', '5')] });
+  let result = await f.run(['--format', 'csv']);
+  assert.equal(result.code, 0, result.error);
+  assert.deepEqual(summaries(result)[0], ['SUM', '3', '5', '15', '0', '15']);
+  assert.deepEqual(scopedRows(result, 'CLOSED')[0].slice(6), ['N/A', '8', 'N/A', 'N/A']);
+  assert.equal(scopedRows(result, 'CLOSED_TOTAL')[0][9], 'N/A');
+  f.activity({ swaps: [swap('2026-11-01T12:00:00Z', '1', '3'), swap('2026-11-02T12:00:00Z', '1', '4')] });
+  result = await f.run(['--format', 'csv']);
+  assert.equal(result.code, 0, result.error);
+  assert.deepEqual(summaries(result)[0], ['SUM', '3', 'N/A', 'N/A', '0', 'N/A']);
+  assert.deepEqual(scopedRows(result, 'CLOSED')[0].slice(6), ['6', '8', '-2', '2']);
+});
+
+test('same-day zero and re-add retain daily netting; only an exact daily zero closes a cycle', async (t) => {
+  const f = fixture(t);
+  await f.seed([
+    { at: '2026-11-01T00:00:00Z', amount: '0.3' },
+    { at: '2026-11-02T00:00:00Z', action: 'ignore', amount: '0.3' },
+    { at: '2026-11-02T01:00:00Z', amount: '0.000000000000000001' },
+  ]);
+  f.activity({ swaps: [swap('2026-11-01T12:00:00Z', '1', '1'), swap('2026-11-02T12:00:00Z', '1', '1')] });
+  let result = await f.run(['--format', 'csv', '--decimals', '20']);
+  assert.equal(result.code, 0, result.error);
+  assert.equal(scopedRows(result, 'CLOSED').length, 0);
+  assert.deepEqual(summaries(result)[0], ['SUM', '0.000000000000000001', '1', '0.3', '0.299999999999999999', '0.000000000000000001']);
+  await f.seed([{ at: '2026-11-03T00:00:00Z', action: 'free', amount: '0.000000000000000001' }]);
+  result = await f.run(['--format', 'csv']);
+  assert.equal(result.code, 0, result.error);
+  assert.deepEqual(summaries(result)[0], ['SUM', '0', 'N/A', '0', '0', '0']);
+  assert.equal(scopedRows(result, 'CLOSED')[0][2], '2026-11-03');
+});

@@ -378,7 +378,7 @@ Releasing more than is reserved is rejected. `add`, `free` and `show` work witho
 credentials or network access. Releasing funds only makes them eligible for a
 subsequent order; it does not itself sell or withdraw anything.
 
-#### Estimate treasury cost and release revenue by day
+#### Estimate the current treasury cycle and closed results
 
 ```bash
 node hozamo treasury cost --exchange safetrade --coin PEARL
@@ -402,18 +402,25 @@ Purchases of the selected coin, swaps into other assets and unfilled orders do
 not enter that average. No historical lots are matched: a negative day is valued
 at its own day's price, without changing earlier days' quantities or prices.
 
-Table and CSV output begin with three summary rows, followed by nonzero daily
-changes in date order. Columns show quantity change, average price, estimated
+A collection cycle starts with a positive daily change from zero and closes
+when the **daily closing balance reaches exactly zero**. A partial release stays
+in its cycle. The next positive day starts a new cycle. Same-day zero-and-re-add
+operations remain a single net day; they do not split a cycle. The current day
+uses movements recorded so far, so later movements that day can change the boundary.
+
+The first table covers **only the currently open cycle**. Closed cycles' gains
+or losses never offset its cost or average. Table and CSV output begin with its
+three summary rows, followed by its nonzero daily changes in date order. Columns show quantity change, average price, estimated
 addition cost, estimated release revenue and estimated net cost (all USDT values
 are gross, before fees):
 
 | Row | Quantity | Average price | Estimated values |
 | --- | --- | --- | --- |
-| `SUM` | Current treasury target: positive days minus negative days | Net cost / current target; N/A when the target is zero | Total cost, total revenue, and their difference |
+| `SUM` | Current treasury target | Current-cycle net cost / current target; N/A when zero | Current-cycle cost, revenue, and their difference |
 | `ADDED` | Sum of positive daily changes | Total addition cost / added quantity | Total estimated addition cost |
 | `RELEASED` | Sum of negative daily changes (negative quantity) | Total release revenue / absolute released quantity | Total estimated revenue; net cost is its negative |
 
-`ADDED` and `RELEASED` are breakdowns of `SUM`, not extra transactions. Their
+`ADDED` and `RELEASED` cover the current cycle only and are breakdowns of `SUM`, not extra transactions. Their
 quantities summarize **net days**, not every individual add/free invocation.
 For example, a day with 6 added and 4 freed contributes 2 to `ADDED` and nothing
 to `RELEASED`, exactly as it contributes +2 to `stats --treasury`.
@@ -425,9 +432,28 @@ at 4 USDT gives:
 - `RELEASED`: -4 coins, estimated revenue 16 USDT, weighted average 4 USDT/coin.
 - `SUM`: 16 coins, net cost `50 - 16 = 34 USDT`, net average `34 / 16 = 2.125`.
 
-Net cost and its average can be negative if estimated release revenue exceeds
-estimated addition cost. At zero balance, historical costs/revenue remain visible
-and the SUM average is N/A; zero balance does not erase history.
+Within an open cycle, net cost and its average can be negative if estimated
+release revenue exceeds its addition cost. At zero balance, there is no open
+cycle: current quantity, cost and revenue are zero and its average is N/A.
+
+A separate **Closed cycles** table shows each completed cycle's start/end UTC
+dates, added/released quantities, weighted addition/release prices, cost, revenue,
+and estimated result (`revenue - cost`). Positive result means estimated surplus;
+negative means estimated loss. Its TOTAL row combines only closed cycles. History
+is retained even when the current treasury is empty.
+
+For example, if a closed cycle cost 30.89887 USDT and released 33.71863 USDT, its
+estimated +2.81976 USDT result stays in the closed section. A later cycle holding
+34 PEARL with estimated cost 50.22554 USDT shows that cost and a 1.47722 average,
+without subtracting the old cycle's result.
+
+CSV remains one rectangular table, but adds `SCOPE`, `FROM`, `TO` before the
+existing columns and `EST. RESULT USDT (GROSS)` at the end. SCOPE is `CURRENT`,
+`CLOSED`, or `CLOSED_TOTAL`. Each cycle includes SUM/ADDED/RELEASED and daily rows;
+FROM/TO identify its first and last movement dates, not a closed date for CURRENT.
+The result cell is populated only on closed SUM rows and CLOSED_TOTAL. Empty
+current cycles have empty FROM/TO. Consumers should filter SCOPE and row labels:
+summary rows are breakdowns, not additional movements to sum again.
 
 This is an **estimate**, not purchase cost, tax cost basis, current market value
 or verified realized profit. `free` only releases protection and does not sell.
@@ -443,18 +469,20 @@ divisions use 100 decimal places; display rounding happens after summing. The
 rounded daily values may therefore differ slightly from their displayed total.
 
 If a nonzero day has no USDT sales, its price and affected value are **N/A**, not
-zero. Only the affected addition/release total is unavailable, but net cost and
-its average are also N/A. Table output additionally shows priced/unpriced
+zero. Only the affected cycle's addition/release total is unavailable, along
+with that cycle's net cost and average. Missing historical prices in a closed
+cycle do not invalidate the current cycle. The combined closed result is N/A
+if any closed cycle cannot be fully priced. Table output additionally shows priced/unpriced
 quantities and known subtotals for each direction. No previous-day or ticker-price
 fallback is used. An API failure fails the command instead of showing an apparently
 complete report. Values depend on the history the exchange makes available.
 
 The command reads one validated snapshot of the **entire local ledger** for the
-selected exchange/coin, without date filtering. It requests authenticated history
+selected exchange/coin, without date filtering, to identify every cycle boundary. It requests authenticated history
 from the earliest to the latest nonzero net day (up to the current time for today).
 Today's result can change as more trades or treasury movements occur. The existing
 10,000-day range limit applies. A missing ledger or only zero-net days needs no
-API request. A corrupt ledger or future-dated entry fails the command.
+API request. A corrupt ledger, future-dated entry, or negative daily closing balance fails the command.
 
 Use the same account credentials as `stats`. No orders are submitted, no ledger
 is modified, and no blockchain explorer is used. Existing `treasury.json` files
@@ -768,7 +796,7 @@ functions or fake clients and verify:
 - treasury accumulation/release, ledger consistency, order protection and override;
 - treasury locking across commands/processes and unchanged state after failures;
 - current treasury snapshots and net changes in table/CSV statistics;
-- daily net treasury valuation, separate addition/release averages, missing prices and signed rounding;
+- daily net treasury valuation, current/closed cycle isolation, separate averages, missing prices and signed rounding;
 - unchanged treasury files during cost queries, including API errors and empty reserves.
 
 For a fast syntax-only check, run:

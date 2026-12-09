@@ -41,12 +41,7 @@ function signedDivide(value, amount) {
   return negative && result !== '0' ? `-${result}` : result;
 }
 
-export function estimateTreasuryCost({ coin, changes, activity, startTime, endTime }) {
-  // Reuse stats' executed-trade weighting and local time filters; ignore transfers.
-  const statistics = aggregateAssetStatistics({
-    coin, startTime, endTime, activity: { swaps: activity.swaps ?? [] },
-  });
-  const salesByDate = new Map(statistics.rows.map((row) => [row.date, row]));
+function estimateChanges(changes, salesByDate) {
   const totals = {
     added: { amount: '0', knownValue: '0', unpricedAmount: '0' },
     released: { amount: '0', knownValue: '0', unpricedAmount: '0' },
@@ -94,4 +89,40 @@ export function estimateTreasuryCost({ coin, changes, activity, startTime, endTi
       netCost: released.value === null ? null : subtractDecimals('0', released.value) },
   ];
   return { rows, summaries, sum, added, released };
+}
+
+export function estimateTreasuryCost({ coin, changes, activity, startTime, endTime }) {
+  // Price once, then keep each collection cycle's totals independent. Missing old
+  // prices must not invalidate an otherwise fully priced current cycle.
+  const statistics = aggregateAssetStatistics({
+    coin, startTime, endTime, activity: { swaps: activity.swaps ?? [] },
+  });
+  const salesByDate = new Map(statistics.rows.map((row) => [row.date, row]));
+  const closedChanges = [];
+  let current = [], balance = '0';
+  for (const change of changes) {
+    balance = change.direction === 'added'
+      ? addDecimals(balance, change.amount)
+      : subtractDecimals(balance, change.amount.slice(1));
+    if (balance.startsWith('-')) {
+      throw new HozamoValidationError('Daily treasury balance becomes negative; check ledger timestamps');
+    }
+    current.push(change);
+    // Deliberately use the daily closing balance: an add/free/re-add on one
+    // UTC day remains one net movement, as in stats --treasury.
+    if (balance === '0') {
+      closedChanges.push(current);
+      current = [];
+    }
+  }
+  const estimateCycle = (days) => ({
+    ...estimateChanges(days, salesByDate),
+    from: days[0]?.date ?? null,
+    to: days.at(-1)?.date ?? null,
+  });
+  return {
+    ...estimateCycle(current),
+    closed: closedChanges.map(estimateCycle),
+    closedTotal: estimateChanges(closedChanges.flat(), salesByDate),
+  };
 }
